@@ -109,7 +109,7 @@ Agent work needs AGENT_WORK_ENABLED and tracing, and is refused in layers: the A
 
 ### Pydantic Schemas (backend/models/schemas.py)
 
-26 pydantic models defining the shape of every piece of data in the system. Built in layers:
+25 pydantic models and 2 enums defining the shape of every piece of data in the system. Built in layers:
 - Enums: AnalysisStatus, QuestionStatus
 - Leaf models: ColumnProfile, CleaningDecision, DescriptiveStats, etc.
 - Mid-tier models: ProfileReport, CleaningReport, AnalysisReport, etc.

@@ -34,7 +34,7 @@ Only load the doc relevant to the current task. Do not load every doc on every s
 
 Installed and available. For invocation details see `docs/plugins-and-mcps.md`.
 
-- Sequential Thinking MCP — structured reasoning before complex decisions
+- Sequential Thinking MCP — structured reasoning before complex decisions (2026-12-09: no longer used; Rule 21's tool until 2026-11-21; decisions.md 2026-12-09)
 - Superpowers Plugin — parallel hypothesis investigation
 - Memory MCP — cumulative intelligence across agents
 - Code Review Plugin — verify computations and pandas code
@@ -79,7 +79,7 @@ Every package, direct and transitive, is pinned in `requirements.txt` (a full lo
 18. ALWAYS use type hints on every function.
 19. ALWAYS use async/await for all FastAPI endpoints.
 20. ALWAYS handle errors explicitly with meaningful messages.
-21. ALWAYS invoke Sequential Thinking MCP before designing any complex feature or agent decision.
+21. ALWAYS plan before designing any complex feature or agent decision: an evaluation pass and a written plan, reviewed before any code. The Sequential Thinking MCP, this rule's tool until 2026-11-21, is no longer used (decisions.md 2026-12-09).
 22. ALWAYS produce output at all three user layers (executive, analyst, technical) for every analysis.
 23. ALWAYS log every major architectural or design decision to `decisions.md` the moment it is made.
 

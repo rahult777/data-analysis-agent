@@ -262,82 +262,234 @@ Files live in `supabase/migrations/<timestamp>_<name>.sql`, end with a commented
 
 ````
 backend/
-  main.py                         FastAPI entry point. Mounts StaticFiles
-                                  at /charts -> backend/outputs/charts/
-  config.py                       All environment variables. Single source
-                                  of truth. Every other module imports from
-                                  here.
+  __init__.py
+  main.py                         FastAPI entry point. Mounts StaticFiles at
+                                  /charts -> backend/outputs/charts/
+  config.py                       All environment variables, read once at
+                                  import. Single source of truth: no other
+                                  module reads an environment variable.
   agents/
     __init__.py
     profiler.py                   The Comprehender
     cleaner.py                    The Thoughtful Cleaner
     analyzer.py                   The Deep Investigator
-    explainer.py                  The Translator and Advisor
-    orchestrator.py               LangGraph graph definition only.
-                                  No business logic here.
+    explainer.py                  The Translator and Advisor; also answers
+                                  custom questions
+    orchestrator.py               The LangGraph graph, its routing and its
+                                  pause handling (the pause-wait nodes,
+                                  which poll Supabase), and run_pipeline.
+                                  The agents' logic lives in their own
+                                  files.
   tools/
     __init__.py
-    data_tools.py                 Pandas operations: load, profile,
-                                  clean, analyze
-    viz_tools.py                  Chart generation with matplotlib,
-                                  seaborn, plotly. Saves to
-                                  backend/outputs/charts/
-    code_executor.py              Safe execution of pandas code for
-                                  custom user questions
+    viz_tools.py                  Chart generation with matplotlib, seaborn,
+                                  plotly. Saves to backend/outputs/charts/
+    code_executor.py              Runs a custom question's model-written
+                                  pandas code; not isolated (errors.md
+                                  2026-10-05)
   models/
     __init__.py
-    schemas.py                    All 26 pydantic models
+    schemas.py                    25 pydantic models and 2 enums
   prompts/
     profiler_system.md            System prompt for The Comprehender
     cleaner_system.md             System prompt for The Thoughtful Cleaner
     analyzer_system.md            System prompt for The Deep Investigator
     explainer_system.md           System prompt for The Translator and
-                                  Advisor - write this one last, on Opus
+                                  Advisor
+    question_code_generator_system.md
+                                  System prompt for a custom question's
+                                  pandas code
+    question_answer_system.md     System prompt for a custom question's
+                                  answer
   utils/
     __init__.py
     supabase_client.py            Single shared Supabase client instance
                                   (one HTTP/1.1 httpx client)
     supabase_retry.py             supabase_call: every Supabase call,
                                   retried on transient transport errors
-    agent_guard.py                agent_work_allowed(), the route guard
-                                  and the shared refusal texts
-    request_gate.py               ASGI gate: Origin check, read-only
-                                  refusal before the body, size caps
+    agent_guard.py                agent_work_allowed(), the route guard and
+                                  the shared refusal texts
+    request_gate.py               ASGI gate: Origin check, read-only refusal
+                                  before the body, size caps
     langsmith_client.py           LangSmith tracing setup
-    file_handler.py               Local file ops + Supabase Storage
-                                  upload/download + cleanup()
-  outputs/
-    charts/                       Generated chart images saved here.
-                                  Listed in .claudeignore.
+    file_handler.py               Upload validation (validate_file),
+                                  temporary local files, Supabase Storage
+                                  upload and download, cleanup_temp_file()
 
 frontend/
+  README.md                       The frontend's guide: its two modes and
+                                  its commands
+  package.json                    Scripts, dependencies and Node 24
+                                  (engines)
+  package-lock.json               The lock that npm ci installs
+  .npmrc                          ignore-scripts=true
+  .env.example                    The template for .env.local: the API's
+                                  address (local mode) and the public
+                                  build's two settings
+  .gitignore
+  .eslintrc.json
+  next.config.mjs                 Picks the data source at build time
+                                  (NEXT_PUBLIC_DATA_SOURCE) and validates
+                                  the public build's settings
+  vercel.json                     Vercel's install and build commands, Git
+                                  deploys and the two header sets
+  tailwind.config.ts
+  postcss.config.mjs
+  tsconfig.json
+  playwright.config.ts            e2e: local mode, every API call
+                                  route-mocked
+  playwright.public.config.ts     e2e: the public build of a synthetic
+                                  snapshot
+  playwright.snapshot.config.ts   e2e: the public build of the committed
+                                  snapshot
+  playwright.live.config.ts       The snapshot suite's browser specs against
+                                  a running site (the live check)
   app/
-    page.tsx                      Home page - file upload
-    analysis/[id]/page.tsx        Results page - three-layer output
-    layout.tsx                    Root layout, dark mode, fonts
+    layout.tsx                    Root layout: the site-wide head and the
+                                  fonts
+    page.tsx                      "/": the upload page in local mode, the
+                                  landing page in the public build
+    not-found.tsx                 The 404 page, in both modes
+    robots.ts                     robots.txt (public build)
+    sitemap.ts                    sitemap.xml (public build)
+    globals.css                   Theme tokens and global styles
+    icon.svg                      The site's icon. scripts/brand-assets.mjs
+                                  renders favicon.ico, apple-icon.png and
+                                  opengraph-image.png from it and from
+                                  scripts/brand/og-card.html
+    favicon.ico
+    apple-icon.png
+    opengraph-image.png           The link-preview card
+    opengraph-image.alt.txt       The card's alt text
+    analysis/
+      [id]/
+        page.tsx                  "/analysis/<id>": the saved run's results,
+                                  rendered at build time in the public
+                                  build; AnalysisPageClient in local mode
+        AnalysisPageClient.tsx    Local mode's analysis page: the live
+                                  progress, then the results
+    fonts/                        Two unused font files from the Next.js
+                                  starter (tasks.md, Frontend backlog)
   components/
     FileUpload.tsx                Drag-and-drop upload zone
     AnalysisProgress.tsx          Live agent pipeline progress indicator
+    PauseQuestion.tsx             The active pause question, shown inline
+    AnalysisResults.tsx           The results view
     InsightReport.tsx             Three-layer report display
     ChartGrid.tsx                 Interactive chart grid
+    CorrelationMatrix.tsx         The correlation matrix
+    CodeBlock.tsx                 Code display with copy to clipboard
     QuestionInput.tsx             Custom question input and answer display
+    SiteHeader.tsx                The public site's header
+    SiteFooter.tsx                The public site's footer
+    ui/                           The base components: accordion, button and
+                                  input on Base UI; label and textarea as
+                                  plain elements
   lib/
-    api.ts                        All API call functions
+    mode.ts                       The data source, fixed at build time by
+                                  NEXT_PUBLIC_DATA_SOURCE
+    api.ts                        Local mode's API calls (axios)
+    api-public.ts                 The public build's stand-in for api.ts: no
+                                  axios and no request
+    chart-url.ts                  Where a chart file is served, in each mode
     types.ts                      TypeScript interfaces matching schemas
+    pause.ts                      Narrowing for the pause question that GET
+                                  /status returns
+    results.ts                    Helpers for the results view
+    snapshot.ts                   The public build's data, read from
+                                  snapshot/ at build time
+    snapshot-rules.mjs            The snapshot's checks, which fail the
+                                  public build closed
+    site.ts                       The public site's name and its two
+                                  build-time settings
+    site-settings.mjs             The checks of those two settings
+    vercel-headers.mjs            The headers vercel.json gives a path,
+                                  matched as Vercel matches them
+    utils.ts                      cn(), the class-name helper
+    mode.test.mjs                 Unit tests of the build-time mode:
+                                  next.config.mjs, mode.ts, site.ts, api.ts,
+                                  api-public.ts and chart-url.ts
+    results.test.mjs              Unit tests of results.ts
+    site-settings.test.mjs        Unit tests of site-settings.mjs
+    snapshot-rules.test.mjs       Unit tests of snapshot-rules.mjs
+    package-config.test.mjs       Unit tests of package.json and .npmrc
+    vercel-config.test.mjs        Unit tests of vercel.json
+  e2e/                            Playwright, local mode: every API call
+                                  route-mocked (mockApi.ts)
+    fixtures/                     The pause questions the mocked API returns
+                                  (captured_*.json and synthetic_*.json)
+      snapshot/                   The synthetic snapshot the public suite
+                                  builds
+        analyses/
+        charts/
+      snapshot-broken/            Five broken snapshots, one folder each,
+                                  for npm run test:builds
+        chart-mismatch/
+          analyses/
+          charts/
+        fixture-guard/
+          analyses/
+        forbidden-key/
+          analyses/
+        missing-manifest/
+          analyses/
+        missing-plotly/
+          analyses/
+          charts/
+  e2e-public/                     Playwright: the public build of the
+                                  synthetic snapshot; also the static server
+                                  (serve-static.mjs) and the helpers the
+                                  other suites share
+  e2e-snapshot/                   Playwright: the public build of the
+                                  committed snapshot;
+                                  playwright.live.config.ts runs its browser
+                                  specs against the live site
+  public/                         third-party-notices.txt, served at
+                                  /third-party-notices.txt
+  scripts/                        The snapshot export and its unit tests,
+                                  the chart copy step of build:public, the
+                                  brand assets, the broken-build tests and
+                                  the live check
+    brand/                        The link-preview card's HTML source
+  snapshot/                       The committed snapshot of one saved run:
+                                  manifest.json, analyses/ and charts/
+    analyses/
+    charts/
 
 tests/
+  __init__.py
+  conftest.py                     Suite-wide settings: no .env, dummy
+                                  credentials, tracing and agent work off
+  fake_supabase.py                An in-memory stand-in for the Supabase
+                                  table API, with fault injection
   test_profiler.py
   test_cleaner.py
   test_analyzer.py
   test_explainer.py
-  test_api.py
+  test_orchestrator.py
+  test_api.py                     The API endpoints
+  test_request_gate.py            The browser-origin settings and the
+                                  request gate
+  test_tracing.py                 Rule 8 as enforced in code
+  test_startup.py                 The start from the repository root only
+  test_file_handler.py            validate_file
+  test_code_executor.py
+  test_viz_tools.py               The interactive charts
+  test_supabase_retry.py          supabase_call and the shared client
+  test_migrations.py              The migrations and the backend's Supabase
+                                  key wiring
   fixtures/
-    iris.csv                      15 rows, 5 columns, clean.
-                                  Basic functionality tests.
+    iris.csv                      15 rows, 5 columns, clean. Basic
+                                  functionality tests.
     messy_data.csv                30% missing values, duplicate rows.
                                   Cleaning tests.
     time_series_data.csv          Date column, numeric values over time.
                                   Time series tests.
+    ambiguous_domain.csv          An unclear domain: the Profiler's and the
+                                  orchestrator's pause tests
+    sparse_pairs.csv              Few complete pairs: the Analyzer's tests
+    domain_pause_tierA.json       A golden domain pause: the Profiler's
+                                  tests
 
 docs/
   intelligence-philosophy.md
@@ -351,16 +503,29 @@ docs/
   ui-and-frontend.md
   plugins-and-mcps.md
 
+supabase/
+  migrations/                     The schema: three migration files, applied
+                                  in filename order (Schema Migrations,
+                                  above)
+
+README.md                         The project's front page
+LICENSE                           MIT
+SECURITY.md                       How to report a vulnerability
 CLAUDE.md                         Lean spine - always loaded
 decisions.md                      Append-only decision log
 tasks.md                          Current build progress
 errors.md                         Error log
-.claudeignore                     Token conservation
-requirements.txt
-.env
-.env.example
+requirements.txt                  The backend's lock: every package, pinned
+requirements-dev.txt              requirements.txt plus the test tools
+                                  (pytest)
+.python-version
+.nvmrc
+.env.example                      The template for .env
 .gitignore
+.claudeignore                     Token conservation
 ````
+
+The block lists every tracked folder and names most files; a folder whose files it does not name is described by role. `git ls-files` lists every tracked file. A local setup also creates these, which git ignores: `backend/outputs/charts/` and `backend/uploads/`, made when the backend starts; `.env` and `frontend/.env.local`, copied from the templates and never committed; and in `frontend/`, `node_modules/`, the builds' `.next/` and `out/`, and the e2e suites' `test-results/`.
 
 ---
 
@@ -403,7 +568,7 @@ The footer's "Built by" link goes to the GitHub profile of the repository's owne
 
 **vercel.json and the host's headers** (decisions.md 2026-11-13). `frontend/vercel.json` sets the Next.js preset (`"framework": "nextjs"`), the install and build commands, Git deploys, `"trailingSlash": false` (a path ending in "/" answers 308 to the path without it) and no `outputDirectory` (the Next builder finds `out/` itself). The Next builder runs both commands with `sh -c` and prints each before it runs (M3b.1; decisions.md 2026-11-28). `"installCommand": "npm ci --ignore-scripts"` installs exactly the lock, where Vercel's default `npm install` promises less, and runs no install script, as `frontend/.npmrc` also says. `"buildCommand": "node -v && npm -v && echo VERCEL=${VERCEL:-unset} && npm run build:public"` puts the Node and npm versions in the build log, then `VERCEL=1`, which the SNAPSHOT_DIR guard relies on, or `VERCEL=unset` when the project hides Vercel's system variables, then the public build (without a build command the preset runs `npm run build`, the local build). `"git": {"deploymentEnabled": {"main": true, "**": false}}`: a push to main deploys, and no other branch builds. Its headers come in two disjoint sets. On `/((?!demo/charts/).*)` the page set: a Content Security Policy (`default-src 'self'`, scripts and styles `'self' 'unsafe-inline'`, `script-src-attr 'none'` so that no inline event handler runs (M3a), images, fonts, connections and frames `'self'`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`, `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, a Permissions-Policy that turns off camera, microphone, geolocation, payment and USB, and `Cross-Origin-Opener-Policy: same-origin` (M3a; decisions.md 2026-11-20). On `/demo/charts/(.*)` the chart set: M2b.2's chart CSP, `script-src 'self' 'unsafe-inline'; sandbox allow-scripts`, with nosniff, `X-Robots-Tag: noindex` and `Referrer-Policy: no-referrer`. Scripts need `'unsafe-inline'`: Next's inline scripts change with every build, and a committed file cannot carry per-build hashes. HSTS is Vercel's default: the production domain sends `max-age=63072000; includeSubDomains; preload` (measured 2026-12-02 and 2026-12-04, M3b.2). If the Next builder misbehaves on Vercel, the fallback is `"framework": null` with `"outputDirectory": "out"` and `"cleanUrls": true`; under it a URL ending in `.html` answers 308 instead of 404, so e2e-public/serve-static.mjs and e2e-public/analysis.spec.ts change with it. Locally, `node e2e-public/serve-static.mjs <root dir> <port> <vercel.json>` serves `out/` with those headers, matched as Vercel matches them (lib/vercel-headers.mjs, with next's bundled path-to-regexp), and with the 308; both public e2e suites run that way.
 
-**The live check** (M3b.1; decisions.md 2026-11-28). Two commands, run in `frontend/`, check the deployed site. The site's address, its repository and the two generated URLs are typed when they are run; until M4's README names the live address, the repository writes them as the placeholders below:
+**The live check** (M3b.1; decisions.md 2026-11-28). Two commands, run in `frontend/`, check the deployed site. The site's address, its repository and the two generated URLs are typed when they are run; the commands keep them as the placeholders below, as instructions for any deployment of this code (README.md names this repository's own site):
 
 ````
 node scripts/live-check.mjs https://<host> --protected <commit URL> <branch URL>
@@ -411,6 +576,8 @@ E2E_LIVE_URL=https://<host> E2E_SITE_URL=https://<host> E2E_GITHUB_URL=https://g
 ````
 
 `scripts/live-check.mjs` uses Node's built-ins only. It checks the status, content type and header set of the pages, the 404, the site's files, a chunk, the CSS, a font, every chart, plotly.min.js and a missing chart; the trailing slash's 308; that a URL ending in `.html` answers 404 and that `/_next/image` returns no image; HSTS, compression and the http redirect; and that `/_src`, `/_logs` and the production deployment's commit and branch URLs (on its page in the dashboard) do not serve the site to an anonymous request. It records cache-control, etag and Access-Control-Allow-Origin. Its header check is e2e-public/site.ts's `expectOneHeaderSet`: every header of the path's set with its exact value and none of the other set's own headers; the host's own headers are allowed. Its expected values are literals. It sends requests only to the addresses it is given and, live, to the site's own host over http, and follows no redirect. It uses HEAD where it needs no body (the analysis page, the site's files, Next's hashed files, the charts and plotly.min.js) and GET elsewhere, reading the body of `/`, the 404, the missing chart and the commit and branch URLs, and cancelling it for the 308, the `.html` URLs, `/_next/image`, the http redirect, `/_src` and `/_logs`. It prints one PASS, FAIL or INFO line per check and ends with `LIVE CHECK PASS` (exit 0) or `LIVE CHECK FAIL (<n>)` (exit 1). `playwright.live.config.ts` runs the snapshot suite's browser specs at 320 and 1280 px against the running site, with no web server of its own (`build-output.spec.ts` and `live.spec.ts` are left out). `E2E_SITE_URL` and `E2E_GITHUB_URL` are the two settings the build was made with, which the specs then expect: while `E2E_LIVE_URL` is set, `e2e-public/fixture.ts` takes them from there. So the live config refuses to start unless all three are set, each in its form (`E2E_LIVE_URL` an http or https origin, `E2E_SITE_URL` an https origin, `E2E_GITHUB_URL` `https://github.com/<owner>/<repo>` with nothing after it), and names the one missing or malformed; the other three Playwright configs refuse to start while `E2E_LIVE_URL` is set. Both commands can rehearse against a local build: build with the real settings, serve `out/` with `node e2e-public/serve-static.mjs out <port> vercel.json`, then run `node scripts/live-check.mjs http://127.0.0.1:<port> --local` (what only the host does becomes INFO lines) and the live config with `E2E_LIVE_URL=http://127.0.0.1:<port>`.
+
+If the live config fails, a rerun follows this rule (decisions.md 2026-12-09): a live-config failure whose trace shows only requests with no response at all gets one rerun of the whole config after ten minutes, both runs recorded; any other failure stops at once; no Playwright retries.
 
 **Exporting the snapshot.** `frontend/snapshot/` is written by `node scripts/export-snapshot.mjs <analysis id> <base url> --note-file <path> [--hide <chart file name>]...`, run in `frontend/`. It reads only the public GET routes and `/charts/` of a local backend, publishes only the keys the page renders, and writes nothing until the data has passed every check (decisions.md 2026-10-13). `--note-file` names a UTF-8 file holding the analysis's "About this example" note (one leading byte order mark and one trailing newline are dropped); the export writes it into `manifest.json` as `{"analyses":[{"id":"<analysis id>","note":"<note>"}]}`. A note is one line of at most 600 characters (code points), with no control or invisible format (Unicode Cf) character, no UUID and no hit of the exact scan (paths, URLs, emails, key-like strings, service and local hosts, IPv4 addresses); the build applies the same rule. A bad argument or note file exits 2 before any request or write (decisions.md 2026-10-17). Start that backend read-only from the repository root, with tracing off inline so the start makes no LangSmith call and with `AGENT_WORK_ENABLED` unset: `LANGCHAIN_TRACING_V2=false python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1 --loop asyncio --http h11`. Pass `http://127.0.0.1:8000` as the base URL, and stop the backend afterwards. The export refuses to run while `frontend/snapshot/` or its temporary folder `frontend/.snapshot-export/` (gitignored) exists, and it never replaces or deletes either: a failure after its first write leaves the temporary folder for inspection.
 

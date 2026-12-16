@@ -14,6 +14,8 @@ Every plugin has a specific trigger condition. When that condition is met, the p
 
 ## Sequential Thinking MCP
 
+**Status (2026-12-09):** no longer used. It was Rule 21's tool until 2026-11-21; Rule 21 (CLAUDE.md) now asks for an evaluation pass and a written plan, reviewed before any code (decisions.md 2026-12-09). This section, its example and the rows that name this MCP in the tables below are kept as history.
+
 **What it does:** Forces structured, step-by-step reasoning before action. Prevents pattern matching to superficially similar situations without thinking through what is actually true about this specific case. When the problem is complex, thinking before acting produces dramatically better outcomes than jumping straight to implementation.
 
 **When to invoke:**

@@ -1,38 +1,48 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Omnalynt: the frontend
 
-## Getting Started
+The web app of [Omnalynt](../README.md): Next.js 14 (App Router), TypeScript, Tailwind CSS 3 and Base UI.
 
-First, run the development server:
+## Two modes
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
+The mode is fixed at build time by `NEXT_PUBLIC_DATA_SOURCE` (lib/mode.ts):
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+- **Local**, the default: the app for the local backend at `NEXT_PUBLIC_API_URL` (`http://localhost:8000` when it is unset), with the upload, the live progress, the pause questions, the results and custom questions.
+- **Public snapshot** (`npm run build:public`): a static export of the saved run in `snapshot/` into `out/`, which makes no API request. It needs `NEXT_PUBLIC_SITE_URL` and `NEXT_PUBLIC_GITHUB_URL`. This is the build Vercel deploys.
 
-End-to-end tests (route-mocked, no backend needed): run `npx playwright install chromium` once, then `npm run test:e2e`. See `docs/ui-and-frontend.md`, "End-to-End Tests (Playwright)".
+## Setup
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+Node 24 (the repository's `.nvmrc`). In `frontend/`:
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+1. For local mode, copy `.env.example` to `.env.local`.
+2. Run `npm ci`. `.npmrc` sets `ignore-scripts=true`, so no package's install script runs.
 
-## Learn More
+The backend's setup is in [docs/infrastructure.md](../docs/infrastructure.md#run-locally).
 
-To learn more about Next.js, take a look at the following resources:
+## Commands
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+| Command | What it does |
+|---|---|
+| `npm run dev` | Local mode under `next dev`, on 127.0.0.1 |
+| `npm run build` | The local build |
+| `npm start` | Serves the local build, on 127.0.0.1 |
+| `npm run build:public` | The public snapshot build: `next build` with `NEXT_PUBLIC_DATA_SOURCE=snapshot`, then the chart files copied into `out/demo/charts/` |
+| `npm run lint` | ESLint, through `next lint` |
+| `npm run test:unit` | Unit tests, with Node's built-in test runner |
+| `npm run test:e2e` | Playwright: the local app with every API call route-mocked (`next dev` on port 3100) |
+| `npm run test:e2e:public` | Playwright: the public build of the synthetic fixture in `e2e/fixtures/snapshot/`, served on port 3200 with vercel.json's headers |
+| `npm run test:e2e:snapshot` | Playwright: the public build of the committed snapshot, served the same way on port 3201 |
+| `npm run test:builds` | Five broken snapshots, each of which must fail the build with its own message |
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## End-to-end tests
 
-## Deploy on Vercel
+Run `npx playwright install chromium` once before the first e2e run. No backend is needed: the local suite mocks every API call, and the two public suites build and serve static files. The builds and the three e2e suites share `.next` and `out/`, so run them one after the other. More in [docs/ui-and-frontend.md](../docs/ui-and-frontend.md#end-to-end-tests-playwright).
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+## The live check
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+Two commands check the deployed site: [docs/infrastructure.md](../docs/infrastructure.md), "The live check".
+
+## More
+
+- [The project's README](../README.md)
+- [docs/ui-and-frontend.md](../docs/ui-and-frontend.md): the UI specification
+- [docs/infrastructure.md](../docs/infrastructure.md#run-locally): running it locally
