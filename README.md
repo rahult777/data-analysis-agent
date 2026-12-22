@@ -6,11 +6,13 @@ Omnalynt runs a CSV or Excel (.xlsx) file through four AI agents that profile it
 
 **Live site:** [omnalynt.vercel.app](https://omnalynt.vercel.app) shows one saved run of the real pipeline on a small synthetic sales dataset, as the agents wrote it, known errors included. It is a read-only copy: it cannot take a file or start an analysis.
 
+**Video:** [a real run in about three and a half minutes](https://www.youtube.com/watch?v=aoyZ4NDZo2I), recorded on the local app with the same dataset: the upload, the three questions the run stops to ask, and the report. The waits are sped up.
+
 ## Highlights
 
 - **Four agents in one LangGraph pipeline.** The Profiler works out what kind of data it is, the Cleaner cleans it, the Analyzer investigates it, and the Explainer writes the report.
 - **Two human checkpoints.** The run stops and asks the person running it when the Profiler's confidence in the data's domain is below 80 out of 100, and when a column is more than 30% empty or extreme values need a person's call.
-- **Code computes, the model reasons.** Python computes the statistics, the duplicate counts, the correlations and every chart. The Cleaner's model chooses from a fixed set of operations, which Python checks and runs. A correlation that rests on fewer than 30 complete pairs is labelled "Cannot Determine" instead of being reported as a finding.
+- **Code computes, the model reasons.** Python computes the column statistics (all but the Profiler's missing-value percentage), the duplicate counts, the correlations and every chart. The Cleaner's model chooses from a fixed set of operations, which Python checks and runs. A correlation that rests on fewer than 30 complete pairs is labelled "Cannot Determine" instead of being reported as a finding.
 - **One report at three depths:** a summary for decision-makers, the full narrative for analysts, and the methods and limits for data scientists.
 - **A static public site and a local backend.** The public site is static files, with no backend, database or key online. The backend runs on its author's computer, and its agents run only when that is turned on for one session, with tracing on.
 - **Tests:** more than 1,000 backend tests and more than 300 browser tests in three suites, plus unit tests, build tests and a live check of the deployed site.
