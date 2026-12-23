@@ -133,12 +133,14 @@ Key decisions, each dated as in [decisions.md](decisions.md):
 - 2026-11-13: the public site gets two separate header sets, one for the pages and one for the chart files.
 - 2026-11-28: Vercel installs exactly the lock, only main deploys, and the live check is code.
 - 2026-12-04: the site is live, with every generated URL behind Vercel's login and a rate limit on the largest file.
+- 2026-12-23: the agents move from Claude Sonnet 4.6 to Claude Sonnet 5.6, and every model call goes through one function.
 
 ## Known limitations
 
 - An .xls file passes the upload checks but then fails in the Profiler, because xlrd is not installed (errors.md, 2026-09-18). Use .xlsx or CSV.
 - A run lives in one server process: if the backend restarts during a run, nothing continues it, and its status stays where it was (docs/infrastructure.md, "Pause State Design").
 - The Technical layer's code blocks are written by the Explainer's model to illustrate each step. They are not the code that ran, and the page says so (errors.md, 2026-10-14).
+- The site's saved run (2026-10-03) and the video (2026-12-17) were made on Claude Sonnet 4.6, before the agents moved to Claude Sonnet 5.6. The known errors in the saved report are logged in [errors.md](errors.md).
 - The saved run's charts include flag columns drawn as if they were measures; the pipeline draws its identifier columns that way too, and those two charts are left out of the site (errors.md, 2026-10-06).
 - starlette 0.37.2's known advisories wait for the backend's web-stack upgrade, planned in [tasks.md](tasks.md).
 

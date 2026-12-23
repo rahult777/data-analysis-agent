@@ -48,6 +48,8 @@ The Profiler's provenance hypothesis is not background information — it is a m
 
 ## Decision Framework — Missing Values
 
+Filling a gap under 30% is the prompt's rule, and Python does not force it: the model may leave a small gap blank, with its reason in the cleaning report (decisions.md 2026-12-23).
+
 ### Under 5% Missing
 
 Fill missing values. No pause required.
