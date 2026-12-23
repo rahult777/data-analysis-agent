@@ -18,8 +18,10 @@ import datetime
 import io
 import json
 import pathlib
-from unittest.mock import DEFAULT, MagicMock, patch
+from typing import Callable
+from unittest.mock import DEFAULT, patch
 
+import httpx
 import numpy as np
 import pandas as pd
 import pytest
@@ -55,6 +57,16 @@ from backend.agents.cleaner import (
 )
 from backend.agents.profiler import load_dataframe
 from backend.models.schemas import AnalysisResponse, CleaningDecision, CleaningReport
+from backend.utils.model_call import ModelReplyError
+from tests.fake_model import (
+    FAILURES,
+    GOOD_SHAPES,
+    FakeModel,
+    assert_request,
+    assert_stored_error,
+    broken,
+    reply,
+)
 
 FIXTURES_DIR = pathlib.Path(__file__).parent / "fixtures"
 
@@ -461,8 +473,7 @@ def test_build_cleaner_message_bool_with_missing_values_uses_distinct_sampling()
 def test_cleaner_node_completes_with_bool_column() -> None:
     """cleaner_node gets past detect_interactions to its LLM call and saves status=cleaned."""
     captured: list[dict] = []
-    response = MagicMock()
-    response.content = [MagicMock(text=json.dumps({"decisions": []}))]
+    model = FakeModel(reply({"decisions": []}))
     state = {"analysis_id": "test-analysis-id", "stored_filename": "bool.csv"}
     # _bool_df leaves `amount` 35% missing; since Build F3 that correctly
     # triggers the missing-value backstop, so fill two gaps (25%) to keep
@@ -471,7 +482,7 @@ def test_cleaner_node_completes_with_bool_column() -> None:
     df.loc[[0, 3], "amount"] = 1.0
 
     with (
-        patch("backend.agents.cleaner.client") as mock_client,
+        patch("backend.agents.cleaner.client", new=model),
         patch("backend.agents.cleaner.get_supabase_client") as mock_get_supabase_client,
         patch("backend.agents.cleaner.create_tracer"),
         patch("backend.agents.cleaner.load_dataframe_from_uploads", return_value=df),
@@ -479,12 +490,11 @@ def test_cleaner_node_completes_with_bool_column() -> None:
         patch("backend.agents.cleaner.cleanup_temp_file"),
         patch.object(pd.DataFrame, "to_parquet"),
     ):
-        mock_client.messages.create.return_value = response
         mock_update = mock_get_supabase_client.return_value.table.return_value.update
         mock_update.side_effect = lambda payload: (captured.append(copy.deepcopy(payload)), DEFAULT)[1]
         result = asyncio.run(cleaner_node(state))
 
-    mock_client.messages.create.assert_called_once()
+    model.stream.assert_called_once()
     assert [payload["status"] for payload in captured] == ["cleaning", "cleaned"]
     assert not any("error_message" in payload for payload in captured)
     # Since Build G the system always removes exact duplicates (4 in this frame);
@@ -763,13 +773,11 @@ def _run_cleaner(
     """Run cleaner_node with every external service mocked.
 
     Returns (result or raised exception, the frame written to parquet or None,
-    Supabase update payloads, the LLM create mock).
+    Supabase update payloads, the mock of the model call).
     """
     saved: dict = {}
     captured: list[dict] = []
-    reply = MagicMock()
-    reply.content = [MagicMock(text=json.dumps(llm_payload))]
-    reply.stop_reason = stop_reason
+    model = llm_payload if isinstance(llm_payload, FakeModel) else FakeModel(reply(llm_payload, stop_reason=stop_reason))
     state = {
         "analysis_id": "test-analysis-id",
         "stored_filename": "messy.csv",
@@ -785,7 +793,7 @@ def _run_cleaner(
         saved["df"] = frame.copy()
 
     with (
-        patch("backend.agents.cleaner.client") as mock_client,
+        patch("backend.agents.cleaner.client", new=model),
         patch("backend.agents.cleaner.get_supabase_client") as mock_get_supabase_client,
         patch("backend.agents.cleaner.create_tracer"),
         patch("backend.agents.cleaner.load_dataframe_from_uploads", return_value=df.copy()),
@@ -793,14 +801,13 @@ def _run_cleaner(
         patch("backend.agents.cleaner.cleanup_temp_file"),
         patch.object(pd.DataFrame, "to_parquet", autospec=True, side_effect=capture_parquet),
     ):
-        mock_client.messages.create.return_value = reply
         mock_update = mock_get_supabase_client.return_value.table.return_value.update
         mock_update.side_effect = lambda payload: (captured.append(copy.deepcopy(payload)), DEFAULT)[1]
         try:
             outcome = asyncio.run(cleaner_node(state))
         except Exception as exc:
             outcome = exc
-    return outcome, saved.get("df"), captured, mock_client.messages.create
+    return outcome, saved.get("df"), captured, model.stream
 
 
 def _user_decisions(outcome: dict, column: str) -> list:
@@ -2136,14 +2143,14 @@ def test_the_report_passes_the_strict_schemas_and_is_plain_json() -> None:
     assert report["re_profile_verification"]["discrepancies"] == []
 
 
-def test_the_cleaner_call_allows_16000_tokens_and_a_truncated_response_fails_clearly() -> None:
+def test_the_cleaner_call_allows_40000_tokens_and_a_truncated_response_fails_clearly() -> None:
     df = _messy()
     outcome, saved, captured, create = _run_cleaner(
         df, _routed([], ("revenue", "none")), _missing_answered(df), stop_reason="max_tokens"
     )
-    assert create.call_args.kwargs["max_tokens"] == 16000
+    assert create.call_args.kwargs["max_tokens"] == 40000
     assert isinstance(outcome, ValueError)
-    assert "truncated: reached the max_tokens ceiling (16000)" in str(outcome)
+    assert "truncated: reached the max_tokens ceiling (40000)" in str(outcome)
     assert saved is None
     assert [p["status"] for p in captured] == ["cleaning", "error"]
 
@@ -2448,14 +2455,13 @@ from tests.fake_supabase import recording_client  # noqa: E402
 
 
 def _run_cleaner_node_failing(llm: object, fail_updates: frozenset) -> tuple:
-    """The bool-column run of Group 7; llm is the model's JSON payload or an exception."""
+    """The bool-column run of Group 7; llm is the model's JSON payload, an exception or a ready FakeModel."""
     supabase, updates = recording_client(fail_updates)
-    response = MagicMock()
-    response.content = [MagicMock(text=json.dumps(llm))] if isinstance(llm, dict) else []
+    model = llm if isinstance(llm, FakeModel) else FakeModel(llm if isinstance(llm, Exception) else reply(llm))
     df = _bool_df(20)
     df.loc[[0, 3], "amount"] = 1.0
     with (
-        patch("backend.agents.cleaner.client") as mock_client,
+        patch("backend.agents.cleaner.client", new=model),
         patch("backend.agents.cleaner.get_supabase_client", return_value=supabase),
         patch("backend.agents.cleaner.create_tracer"),
         patch("backend.agents.cleaner.load_dataframe_from_uploads", return_value=df),
@@ -2463,10 +2469,6 @@ def _run_cleaner_node_failing(llm: object, fail_updates: frozenset) -> tuple:
         patch("backend.agents.cleaner.cleanup_temp_file"),
         patch.object(pd.DataFrame, "to_parquet"),
     ):
-        if isinstance(llm, Exception):
-            mock_client.messages.create.side_effect = llm
-        else:
-            mock_client.messages.create.return_value = response
         try:
             result = asyncio.run(cleaner_node({"analysis_id": "test-analysis-id", "stored_filename": "bool.csv"}))
         except Exception as exc:
@@ -2486,3 +2488,37 @@ def test_cleaner_error_write_survives_one_transient_failure() -> None:
     assert isinstance(result, RuntimeError) and str(result) == "llm down"
     assert [p["status"] for p in payloads] == ["cleaning", "error", "error"]
     assert payloads[-1]["error_message"] == "SYSTEM_ERROR: llm down"
+
+
+# ---------------------------------------------------------------------------
+# The model call (backend/utils/model_call.py)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("shape", GOOD_SHAPES.values(), ids=GOOD_SHAPES)
+def test_cleaner_reads_every_shape_of_reply_and_sends_its_ceiling(shape: Callable) -> None:
+    model = FakeModel(shape({"decisions": []}))
+    result, payloads = _run_cleaner_node_failing(model, frozenset())
+    assert not isinstance(result, Exception)
+    assert [p["status"] for p in payloads] == ["cleaning", "cleaned"]
+    assert_request(model, ("cleaner", 40000))
+
+
+@pytest.mark.parametrize("script, says", FAILURES.values(), ids=FAILURES)
+def test_cleaner_saves_only_the_error_when_its_reply_is_unusable(script: Callable, says: str) -> None:
+    result, payloads = _run_cleaner_node_failing(FakeModel(*script()), frozenset())
+    assert isinstance(result, ModelReplyError)
+    assert [p["status"] for p in payloads] == ["cleaning", "error"]
+    assert_stored_error(payloads[-1]["error_message"], "Cleaner", says)
+
+
+def test_a_broken_cleaner_reply_is_asked_for_again_and_the_answered_pauses_are_kept() -> None:
+    """The failure D5 exists for: a dropped connection used to be repeated by the SDK, and a failed Cleaner call
+    throws away the pauses the user has already answered."""
+    df = _messy()
+    model = FakeModel(broken(httpx.RemoteProtocolError("gone")), reply(_routed([], ("revenue", "none"))))
+    outcome, saved, captured, create = _run_cleaner(df, model, _missing_answered(df))
+    assert not isinstance(outcome, Exception)
+    assert create.call_count == 2
+    assert _sent_message(create)["resolved_pauses"]
+    assert saved is not None and captured[-1]["status"] == "cleaned"

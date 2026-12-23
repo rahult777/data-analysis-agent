@@ -230,7 +230,7 @@ This is not per-user authentication. Adding Supabase Auth later would need expli
 
 ## Observability Model
 
-When tracing is on, every pipeline run is traced in LangSmith. The orchestrator attaches one tracer (`create_tracer("pipeline")`) to the graph run's callbacks, and LangGraph records each node it runs (profiler, cleaner, the pause-wait nodes, analyzer, explainer) with the state it received, the state it returned, and any error. The agents call the Anthropic SDK directly, so each model call is not recorded as a separate LLM run; what an agent decided and saved shows in its node's returned state, and its full report is stored in Supabase.
+When tracing is on, every pipeline run is traced in LangSmith. The orchestrator attaches one tracer (`create_tracer("pipeline")`) to the graph run's callbacks, and LangGraph records each node it runs (profiler, cleaner, the pause-wait nodes, analyzer, explainer) with the state it received, the state it returned, and any error. The agents call the Anthropic SDK directly, through one shared function (`call_model` in `backend/utils/model_call.py`), so each model call is not recorded as a separate LLM run; what an agent decided and saved shows in its node's returned state, and its full report is stored in Supabase.
 
 Custom questions (POST /question → answer_question) run outside the graph; since M2a their tracer is attached through a traced run named explainer-question.
 

@@ -236,6 +236,8 @@ Every Supabase call goes through `supabase_call` (`backend/utils/supabase_retry.
 - **Everything else** (absolute `update().eq("id")` writes, reads, Storage `exists`/`download`) is a plain retry. Storage uploads use `upsert` (the string `"true"`), so a re-sent upload overwrites the same bytes.
 - **The pause poll** retries each read through `supabase_call`; if that still fails, the wait loop keeps polling and raises only after 120 s of consecutive failures.
 
+Every model call goes through `call_model` (`backend/utils/model_call.py`) in the same way, with its own structural test in `tests/test_model_call.py`. It always streams, sends the effort, and checks why the reply stopped before it returns the last text block: a truncated, refused or empty reply raises its own error, which never carries the reply's text. The SDK does not repeat a stream that breaks off in the middle, so `call_model` asks once more after 3 s, and raises if that reply breaks off too. An HTTP error from before the stream opened is the SDK's to retry, and is never repeated here.
+
 ### Supabase Storage
 
 Bucket: `cleaned-datasets`
@@ -307,6 +309,8 @@ backend/
                                   (one HTTP/1.1 httpx client)
     supabase_retry.py             supabase_call: every Supabase call,
                                   retried on transient transport errors
+    model_call.py                 call_model: every model call, streamed;
+                                  a reply that breaks off is repeated once
     agent_guard.py                agent_work_allowed(), the route guard and
                                   the shared refusal texts
     request_gate.py               ASGI gate: Origin check, read-only refusal
@@ -462,6 +466,8 @@ tests/
                                   credentials, tracing and agent work off
   fake_supabase.py                An in-memory stand-in for the Supabase
                                   table API, with fault injection
+  fake_model.py                   Streamed model replies, read by the real
+                                  SDK over an in-memory transport
   test_profiler.py
   test_cleaner.py
   test_analyzer.py
@@ -476,6 +482,7 @@ tests/
   test_code_executor.py
   test_viz_tools.py               The interactive charts
   test_supabase_retry.py          supabase_call and the shared client
+  test_model_call.py              call_model, the one shared model call
   test_migrations.py              The migrations and the backend's Supabase
                                   key wiring
   fixtures/
@@ -618,7 +625,7 @@ The backend's variables are loaded via `backend/config.py`, which fails fast on 
 | Variable | Purpose |
 |----------|---------|
 | ANTHROPIC_API_KEY | Claude API access for all agents |
-| ANTHROPIC_MODEL | Claude model id the agents call (`.env.example`: `claude-sonnet-4-6`) |
+| ANTHROPIC_MODEL | Claude model id the agents call (`.env.example`: `claude-sonnet-5-6`) |
 | SUPABASE_URL | Supabase project URL |
 | SUPABASE_SECRET_KEY | Supabase secret key (`sb_secret_…`, authenticates as `service_role`, bypasses RLS) — the backend's only database key |
 | LANGSMITH_API_KEY | LangSmith tracing — required only when tracing is on |

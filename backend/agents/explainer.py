@@ -16,7 +16,7 @@ import pandas as pd
 from anthropic import Anthropic
 from langchain_core.runnables import RunnableLambda
 
-from backend.config import ANTHROPIC_API_KEY, ANTHROPIC_MODEL
+from backend.config import ANTHROPIC_API_KEY
 from backend.models.schemas import (
     AnalysisStatus,
     ExecutiveSummary,
@@ -29,6 +29,7 @@ from backend.tools.code_executor import run_question
 from backend.utils.agent_guard import agent_work_allowed
 from backend.utils.file_handler import cleanup_temp_file, download_from_storage
 from backend.utils.langsmith_client import create_tracer
+from backend.utils.model_call import call_model
 from backend.utils.supabase_client import get_supabase_client
 from backend.utils.supabase_retry import supabase_call
 from backend.agents.profiler import PipelineState, load_system_prompt, parse_json_response
@@ -37,15 +38,13 @@ logger = logging.getLogger(__name__)
 
 client = Anthropic(api_key=ANTHROPIC_API_KEY)
 
-# Output-token ceiling for the explainer's synthesis call. Raised from 8000 to
-# match the analyzer fix (errors.md 2026-06-03): the explainer emits a large
-# three-layer report (5 executive bullets + analyst narrative + technical
-# methodology and code blocks) that can exceed 8000 tokens and truncate mid-JSON
-# (stop_reason="max_tokens"). NOTE: 32000 is above the SDK's non-streaming ceiling
-# (~21.3K, beyond which messages.create raises "Streaming is required..."), so the
-# synthesis call MUST use messages.stream(). The smaller custom-question calls
-# (max_tokens=2000/1000) stay non-streaming. See errors.md 2026-06-04.
-EXPLAINER_MAX_TOKENS = 32000
+# Output-token ceilings; thinking counts toward them. Measured for claude-sonnet-5-6
+# (decisions.md 2026-12-23). The report is the largest reply of the pipeline: 5
+# executive bullets, the analyst narrative, and the technical methodology with its
+# code blocks (errors.md 2026-06-03).
+EXPLAINER_MAX_TOKENS = 60000
+QUESTION_CODE_MAX_TOKENS = 20000
+QUESTION_ANSWER_MAX_TOKENS = 8000
 
 # The stored answer when a question is refused because agent work is not allowed.
 _QUESTIONS_UNAVAILABLE = "Questions are not available on this server right now."
@@ -138,29 +137,10 @@ async def explainer_node(state: PipelineState) -> dict:
         message = build_explainer_message(state)
         system_prompt = load_system_prompt("explainer")
 
-        def _run_explainer_stream():
-            # Must stream: EXPLAINER_MAX_TOKENS exceeds the SDK's non-streaming
-            # ceiling (see the constant's note). get_final_message() returns the
-            # same Message shape messages.create() would, so the stop_reason
-            # guard and JSON parsing below are unchanged.
-            with client.messages.stream(
-                model=ANTHROPIC_MODEL,
-                max_tokens=EXPLAINER_MAX_TOKENS,
-                system=system_prompt,
-                messages=[{"role": "user", "content": message}],
-            ) as stream:
-                return stream.get_final_message()
-
-        response = await asyncio.to_thread(_run_explainer_stream)
-
-        if response.stop_reason == "max_tokens":
-            raise ValueError(
-                "Explainer LLM response truncated: reached the max_tokens "
-                f"ceiling ({EXPLAINER_MAX_TOKENS}) before the JSON was complete. "
-                "Raise EXPLAINER_MAX_TOKENS or reduce the explainer's output size."
-            )
-
-        explainer_response = parse_json_response(response.content[0].text)
+        text = await call_model(
+            client, agent="Explainer", system=system_prompt, message=message, max_tokens=EXPLAINER_MAX_TOKENS
+        )
+        explainer_response = parse_json_response(text)
 
         # Save raw dicts to Supabase JSONB — do NOT validate through pydantic.
         # The LLM output contract and pydantic schema field names differ; see decisions.md.
@@ -312,16 +292,14 @@ async def answer_question(
                 default=str,
             )
 
-            code_api_response = await asyncio.to_thread(
-                lambda: client.messages.create(
-                    model=ANTHROPIC_MODEL,
-                    max_tokens=2000,
-                    system=code_system_prompt,
-                    messages=[{"role": "user", "content": code_message}],
-                )
+            code_json = await call_model(
+                client,
+                agent="Question code",
+                system=code_system_prompt,
+                message=code_message,
+                max_tokens=QUESTION_CODE_MAX_TOKENS,
             )
-
-            code_response = parse_json_response(code_api_response.content[0].text)
+            code_response = parse_json_response(code_json)
             pandas_code: str = code_response.get("pandas_code", "")
 
             if not pandas_code:
@@ -373,16 +351,14 @@ async def answer_question(
                 default=str,
             )
 
-            answer_api_response = await asyncio.to_thread(
-                lambda: client.messages.create(
-                    model=ANTHROPIC_MODEL,
-                    max_tokens=1000,
-                    system=answer_system_prompt,
-                    messages=[{"role": "user", "content": answer_message}],
-                )
+            answer_json = await call_model(
+                client,
+                agent="Question answer",
+                system=answer_system_prompt,
+                message=answer_message,
+                max_tokens=QUESTION_ANSWER_MAX_TOKENS,
             )
-
-            answer_response = parse_json_response(answer_api_response.content[0].text)
+            answer_response = parse_json_response(answer_json)
             answer_text: str = answer_response.get("answer", "I could not formulate an answer.")
 
             await supabase_call(

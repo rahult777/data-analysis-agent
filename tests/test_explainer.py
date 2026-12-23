@@ -91,13 +91,22 @@ def test_explainer_node_integration():
 # ---------------------------------------------------------------------------
 
 import asyncio  # noqa: E402
-import json  # noqa: E402
 import pathlib  # noqa: E402
-from unittest.mock import AsyncMock, MagicMock, patch  # noqa: E402
+from typing import Callable  # noqa: E402
+from unittest.mock import AsyncMock, patch  # noqa: E402
 
 from langchain_core.callbacks import BaseCallbackHandler  # noqa: E402
 
 from backend.agents.explainer import answer_question, explainer_node  # noqa: E402
+from backend.utils.model_call import ModelReplyError  # noqa: E402
+from tests.fake_model import (  # noqa: E402
+    FAILURES,
+    GOOD_SHAPES,
+    FakeModel,
+    assert_request,
+    assert_stored_error,
+    reply,
+)
 from tests.fake_supabase import recording_client  # noqa: E402
 
 EXPLAINER_REPLY = {
@@ -108,20 +117,12 @@ EXPLAINER_REPLY = {
 
 def _run_explainer_node_failing(llm: object, fail_updates: frozenset) -> tuple:
     supabase, updates = recording_client(fail_updates)
-    message = MagicMock()
-    message.stop_reason = "end_turn"
-    message.content = [MagicMock(text=json.dumps(llm))] if isinstance(llm, dict) else []
-    manager = MagicMock()
-    manager.__enter__.return_value.get_final_message.return_value = message
+    model = llm if isinstance(llm, FakeModel) else FakeModel(llm if isinstance(llm, Exception) else reply(llm))
     with (
-        patch("backend.agents.explainer.client") as mock_client,
+        patch("backend.agents.explainer.client", new=model),
         patch("backend.agents.explainer.get_supabase_client", return_value=supabase),
         patch("backend.agents.explainer.create_tracer"),
     ):
-        if isinstance(llm, Exception):
-            mock_client.messages.stream.side_effect = llm
-        else:
-            mock_client.messages.stream.return_value = manager
         try:
             result = asyncio.run(explainer_node({"analysis_id": "test-id"}))
         except Exception as exc:
@@ -143,31 +144,26 @@ def test_explainer_error_write_survives_one_transient_failure() -> None:
     assert payloads[-1]["error_message"] == "SYSTEM_ERROR: llm down"
 
 
-def _reply(payload: dict) -> MagicMock:
-    reply = MagicMock()
-    reply.content = [MagicMock(text=json.dumps(payload))]
-    return reply
-
-
 def _answer_question_failing(
     tmp_path: pathlib.Path,
     code: str,
     fail_updates: frozenset,
     download_error: Exception | None = None,
     tracer: BaseCallbackHandler | None = None,
+    model: FakeModel | None = None,
 ) -> tuple:
     parquet = tmp_path / "q.parquet"
     pd.DataFrame({"a": [1, 2, 3]}).to_parquet(parquet, index=False)
     supabase, updates = recording_client(fail_updates)
     download = AsyncMock(side_effect=download_error) if download_error else AsyncMock(return_value=str(parquet))
+    model = model or FakeModel(reply({"pandas_code": code}), reply({"answer": "The total is 6."}))
     with (
-        patch("backend.agents.explainer.client") as mock_client,
+        patch("backend.agents.explainer.client", new=model),
         patch("backend.agents.explainer.get_supabase_client", return_value=supabase),
         patch("backend.agents.explainer.create_tracer", return_value=tracer),
         patch("backend.agents.explainer.download_from_storage", new=download),
         patch("backend.agents.explainer.cleanup_temp_file", new=AsyncMock()),
     ):
-        mock_client.messages.create.side_effect = [_reply({"pandas_code": code}), _reply({"answer": "The total is 6."})]
         result = asyncio.run(answer_question("test-id", "q-1", "What is the total?"))
     assert all(table == "questions" for table, _ in updates)
     return result, [payload for _, payload in updates]
@@ -242,3 +238,53 @@ def test_question_without_a_tracer_runs_no_runnable(tmp_path: pathlib.Path) -> N
     runnable.assert_not_called()
     assert result == {"answer": "The total is 6.", "pandas_code": "result = df['a'].sum()"}
     assert [p["status"] for p in payloads] == ["answering", "complete"]
+
+
+# ---------------------------------------------------------------------------
+# The model calls (backend/utils/model_call.py)
+# ---------------------------------------------------------------------------
+
+_SUM_CODE = {"pandas_code": "result = df['a'].sum()"}
+_SUM_ANSWER = {"answer": "The total is 6."}
+
+
+@pytest.mark.parametrize("shape", GOOD_SHAPES.values(), ids=GOOD_SHAPES)
+def test_explainer_reads_every_shape_of_reply_and_sends_its_ceiling(shape: Callable) -> None:
+    model = FakeModel(shape(EXPLAINER_REPLY))
+    result, _ = _run_explainer_node_failing(model, frozenset())
+    assert result["insight_report"] == EXPLAINER_REPLY["insight_report"]
+    assert_request(model, ("explainer", 60000))
+
+
+@pytest.mark.parametrize("script, says", FAILURES.values(), ids=FAILURES)
+def test_explainer_saves_only_the_error_when_its_reply_is_unusable(script: Callable, says: str) -> None:
+    result, payloads = _run_explainer_node_failing(FakeModel(*script()), frozenset())
+    assert isinstance(result, ModelReplyError)
+    assert [p["status"] for p in payloads] == ["explaining", "error"]
+    assert_stored_error(payloads[-1]["error_message"], "Explainer", says)
+
+
+@pytest.mark.usefixtures("agent_work_on")
+@pytest.mark.parametrize("shape", GOOD_SHAPES.values(), ids=GOOD_SHAPES)
+def test_both_question_calls_read_every_shape_of_reply_and_send_their_ceilings(
+    tmp_path: pathlib.Path, shape: Callable
+) -> None:
+    model = FakeModel(shape(_SUM_CODE), shape(_SUM_ANSWER))
+    result, payloads = _answer_question_failing(tmp_path, "", frozenset(), model=model)
+    assert result == {"answer": "The total is 6.", "pandas_code": _SUM_CODE["pandas_code"]}
+    assert [p["status"] for p in payloads] == ["answering", "complete"]
+    assert_request(model, ("question_code_generator", 20000), ("question_answer", 8000))
+
+
+@pytest.mark.usefixtures("agent_work_on")
+@pytest.mark.parametrize("before, agent", [([], "Question code"), ([_SUM_CODE], "Question answer")], ids=["code", "answer"])
+@pytest.mark.parametrize("script, says", FAILURES.values(), ids=FAILURES)
+def test_an_unusable_question_reply_saves_only_the_error_and_logs_why(
+    tmp_path: pathlib.Path, script: Callable, says: str, before: list, agent: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    model = FakeModel(*map(reply, before), *script())
+    result, payloads = _answer_question_failing(tmp_path, "", frozenset(), model=model)
+    assert result == {"answer": "An error occurred while computing the answer.", "pandas_code": ""}
+    assert payloads == [{"status": "answering"}, {"status": "error"}]
+    [record] = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert_stored_error(f"SYSTEM_ERROR: {record.exc_info[1]}", agent, says)

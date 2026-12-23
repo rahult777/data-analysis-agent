@@ -25,7 +25,7 @@ from backend.agents.profiler import (
     load_system_prompt,
     parse_json_response,
 )
-from backend.config import ANTHROPIC_API_KEY, ANTHROPIC_MODEL
+from backend.config import ANTHROPIC_API_KEY
 from backend.models.schemas import (
     AnalysisReport,
     AnalysisStatus,
@@ -38,6 +38,7 @@ from backend.models.schemas import (
 from backend.tools.viz_tools import generate_all_charts
 from backend.utils.file_handler import cleanup_temp_file, download_from_storage
 from backend.utils.langsmith_client import create_tracer
+from backend.utils.model_call import ModelReplyError, call_model
 from backend.utils.supabase_client import get_supabase_client
 from backend.utils.supabase_retry import supabase_call
 
@@ -45,14 +46,10 @@ logger = logging.getLogger(__name__)
 
 client = Anthropic(api_key=ANTHROPIC_API_KEY)
 
-# Output-token ceiling for the analyzer's synthesis call. Raised from 8000 after
-# the first end-to-end run truncated mid-JSON (stop_reason="max_tokens"): the
-# analyzer echoes the full computed stats blocks (which Python overwrites
-# downstream), so the response is large. NOTE: 32000 is above the SDK's
-# non-streaming ceiling (~21.3K, beyond which messages.create raises
-# "Streaming is required..."), so the synthesis call MUST use messages.stream().
-# See errors.md 2026-06-03 / 2026-06-04.
-ANALYZER_MAX_TOKENS = 32000
+# Output-token ceiling for each analyzer call; thinking counts toward it. Raised
+# from 8000 after the first end-to-end run truncated mid-JSON (errors.md
+# 2026-06-03), and measured for claude-sonnet-5-6 (decisions.md 2026-12-23).
+ANALYZER_MAX_TOKENS = 60000
 
 # The Pearson reliability floor (analyzer_system.md Section 6): a correlation
 # resting on fewer complete pairs than this is Cannot Determine, whatever label
@@ -64,27 +61,17 @@ CORRELATION_MIN_PAIRS = 30
 # previous response, only the criteria it failed.
 ANALYZER_MAX_CALLS = 3
 
-class AnalyzerResponseTruncated(ValueError):
-    """The Analyzer's response stopped at max_tokens before its JSON was complete."""
-
-
-class AnalyzerResponseEmpty(ValueError):
-    """The Analyzer's response had no text content block (e.g. a refusal)."""
-
-
 class AnalyzerResponseNotJSON(ValueError):
     """The Analyzer's response text could not be parsed as JSON."""
 
 
 def _unusable_reason(exc: Exception) -> str:
     """A short, user-safe description of why a retry could not be used (the full
-    exception, which can hold raw model text, goes only to the log). The three
-    response failures are raised as their own types where they happen; anything
-    else is the call itself failing."""
-    if isinstance(exc, AnalyzerResponseTruncated):
-        return "the response was truncated at the output-token ceiling"
-    if isinstance(exc, AnalyzerResponseEmpty):
-        return "the response had no text content"
+    exception, which can hold raw model text, goes only to the log). An unusable
+    reply (truncated, refused, empty, broken off) brings its own; anything else
+    is the call itself failing."""
+    if isinstance(exc, ModelReplyError):
+        return exc.reason
     if isinstance(exc, AnalyzerResponseNotJSON):
         return "the response was not valid JSON"
     return f"the call failed ({type(exc).__name__})"
@@ -1088,36 +1075,15 @@ async def analyzer_node(state: PipelineState) -> dict:
                 failed_criteria=failed_criteria,
             )
 
-            def _run_analyzer_stream():
-                # Must stream: ANALYZER_MAX_TOKENS exceeds the SDK's non-streaming
-                # ceiling (see the constant's note). get_final_message() returns the
-                # same Message shape messages.create() would, so the stop_reason
-                # guard and JSON parsing below are unchanged.
-                with client.messages.stream(
-                    model=ANTHROPIC_MODEL,
-                    max_tokens=ANALYZER_MAX_TOKENS,
-                    system=system_prompt,
-                    messages=[{"role": "user", "content": user_message}],
-                ) as stream:
-                    return stream.get_final_message()
-
             calls_made += 1
             try:
-                response = await asyncio.to_thread(_run_analyzer_stream)
-                if response.stop_reason == "max_tokens":
-                    raise AnalyzerResponseTruncated(
-                        "Analyzer LLM response truncated: reached the max_tokens "
-                        f"ceiling ({ANALYZER_MAX_TOKENS}) before the JSON was complete. "
-                        "Raise ANALYZER_MAX_TOKENS or reduce the analyzer's output size."
-                    )
-                text = (
-                    getattr(response.content[0], "text", None) if response.content else None
+                text = await call_model(
+                    client,
+                    agent="Analyzer",
+                    system=system_prompt,
+                    message=user_message,
+                    max_tokens=ANALYZER_MAX_TOKENS,
                 )
-                if not isinstance(text, str):
-                    raise AnalyzerResponseEmpty(
-                        "Analyzer LLM response has no text content "
-                        f"(stop_reason={response.stop_reason!r})."
-                    )
                 try:
                     candidate = parse_json_response(text)
                 except ValueError as parse_error:

@@ -24,6 +24,7 @@ from backend.agents.orchestrator import (
     route_after_profiler,
     run_pipeline,
 )
+from tests.fake_model import FakeModel, reply
 
 # run_pipeline refuses unless agent work is allowed (that refusal is tested in test_tracing.py).
 pytestmark = pytest.mark.usefixtures("agent_work_on")
@@ -298,12 +299,6 @@ CORRECT_ANSWER = {
 }
 
 
-def _llm_reply(payload: dict) -> MagicMock:
-    reply = MagicMock()
-    reply.content = [MagicMock(text=json.dumps(payload))]
-    return reply
-
-
 def _resumed_report() -> dict:
     return {
         "column_profiles": [],
@@ -329,8 +324,9 @@ def run_resumed_pipeline(
     orchestrator_client, updates = make_orchestrator_supabase_mock()
     # LangGraph 0.2.0 rejects a node update that writes no keys.
     cleaner = AsyncMock(side_effect=lambda state: {"error_message": None})
+    model = FakeModel(reply(first_llm_payload), reply(second_llm_payload))
     with (
-        patch("backend.agents.profiler.client") as llm,
+        patch("backend.agents.profiler.client", new=model),
         patch("backend.agents.profiler.get_supabase_client"),
         patch("backend.agents.profiler.create_tracer"),
         patch(
@@ -345,13 +341,12 @@ def run_resumed_pipeline(
         patch("backend.agents.orchestrator.analyzer_node", new=AsyncMock(return_value={"error_message": None})),
         patch("backend.agents.orchestrator.explainer_node", new=AsyncMock(return_value={"error_message": None})),
     ):
-        llm.messages.create.side_effect = [_llm_reply(first_llm_payload), _llm_reply(second_llm_payload)]
         initial_state = asyncio.run(build_initial_state("test-id", "ambiguous_domain.csv", None, None))
         try:
             outcome = asyncio.run(run_pipeline(initial_state))
         except Exception as exc:
             outcome = exc
-    return outcome, cleaner, llm.messages.create, updates
+    return outcome, cleaner, model.stream, updates
 
 
 def test_run_pipeline_domain_resume_hands_cleaner_a_settled_profile():
@@ -455,13 +450,14 @@ def run_cleaner_pauses(llm_payloads: list, answers: list, frame: pd.DataFrame | 
     orchestrator_client, updates = make_orchestrator_supabase_mock()
     saved: dict = {}
     analyzer = AsyncMock(side_effect=lambda state: {"error_message": None})
+    model = FakeModel(*map(reply, llm_payloads))
 
     def capture_parquet(frame: pd.DataFrame, *args, **kwargs) -> None:
         saved["df"] = frame.copy()
 
     with (
         patch("backend.agents.orchestrator.profiler_node", new=AsyncMock(return_value=PROFILE_STATE)),
-        patch("backend.agents.cleaner.client") as llm,
+        patch("backend.agents.cleaner.client", new=model),
         patch("backend.agents.cleaner.get_supabase_client"),
         patch("backend.agents.cleaner.create_tracer"),
         patch(
@@ -478,13 +474,12 @@ def run_cleaner_pauses(llm_payloads: list, answers: list, frame: pd.DataFrame | 
         patch("backend.agents.orchestrator.analyzer_node", new=analyzer),
         patch("backend.agents.orchestrator.explainer_node", new=AsyncMock(return_value={"error_message": None})),
     ):
-        llm.messages.create.side_effect = [_llm_reply(payload) for payload in llm_payloads]
         initial_state = asyncio.run(build_initial_state("test-id", "messy_data.csv", None, None))
         try:
             outcome = asyncio.run(run_pipeline(initial_state))
         except Exception as exc:
             outcome = exc
-    return outcome, analyzer, llm.messages.create, updates, saved.get("df")
+    return outcome, analyzer, model.stream, updates, saved.get("df")
 
 
 def _sent(create, call: int) -> dict:

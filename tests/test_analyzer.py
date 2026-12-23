@@ -24,6 +24,20 @@ import pytest
 
 from backend.agents import analyzer
 from backend.agents.profiler import load_system_prompt
+from backend.utils.model_call import ModelReplyError
+from tests.fake_model import (
+    EXPLANATION,
+    FAILURES,
+    GOOD_SHAPES,
+    REASONS,
+    REPLY_TEXT,
+    FakeModel,
+    HttpReply,
+    assert_request,
+    assert_stored_error,
+    broken,
+    reply,
+)
 from backend.agents.analyzer import (
     CORRELATION_MIN_PAIRS,
     _is_id_column,
@@ -893,17 +907,6 @@ def test_analyzer_prompt_states_the_floor_as_a_confidence_ceiling() -> None:
     assert "- High confidence assigned to a correlation with n below 30 pairs." not in prompt
 
 
-def _stream_returning(payload: dict) -> Callable[..., MagicMock]:
-    def stream(**kwargs: object) -> MagicMock:
-        message = MagicMock()
-        message.stop_reason = "end_turn"
-        message.content = [MagicMock(text=json.dumps(payload))]
-        manager = MagicMock()
-        manager.__enter__.return_value.get_final_message.return_value = message
-        return manager
-    return stream
-
-
 def test_analyzer_node_saves_the_floored_report_once(tmp_path: pathlib.Path) -> None:
     """Node level: n comes from the cleaned parquet (not the Profiler's 60 rows), the
     floor runs before the single analysis_report save, and the returned state is the
@@ -943,18 +946,19 @@ def test_analyzer_node_saves_the_floored_report_once(tmp_path: pathlib.Path) -> 
         "profiler_top_3_concerns": copy.deepcopy(_CONCERNS),
         "profiler_top_3_patterns": [],
     }
+    model = FakeModel(reply(model_payload))
     with (
         patch("backend.agents.analyzer.get_supabase_client", return_value=supabase),
         patch("backend.agents.analyzer.load_cleaned_dataframe", new=AsyncMock(return_value=cleaned)),
         patch("backend.agents.analyzer.cleanup_temp_file", new=AsyncMock()),
         patch("backend.agents.analyzer.generate_all_charts", return_value=["chart.png"]),
         patch("backend.agents.analyzer.create_tracer", return_value=MagicMock()),
-        patch.object(analyzer.client.messages, "stream", side_effect=_stream_returning(model_payload)) as stream,
+        patch("backend.agents.analyzer.client", new=model),
     ):
         result = asyncio.run(analyzer_node(state))
 
-    assert stream.call_count == 1
-    sent = json.loads(stream.call_args.kwargs["messages"][0]["content"])
+    assert model.stream.call_count == 1
+    sent = json.loads(model.stream.call_args.kwargs["messages"][0]["content"])
     assert sorted(p["n"] for p in sent["correlation"]["strong_pairs"]) == [14, 24, 50]
 
     save_calls = [
@@ -1236,11 +1240,12 @@ def test_check_records_one_failure_per_criterion_not_per_item() -> None:
 # --- node level -------------------------------------------------------------
 
 
-def _raw(item: object) -> tuple:
-    """(stop_reason, text) for one canned model response."""
-    if isinstance(item, (tuple, Exception)):
+def _scripted(item: object) -> HttpReply | Exception:
+    """One canned model response: (stop_reason, text or None), a payload, a ready reply or an exception."""
+    if isinstance(item, (HttpReply, Exception)):
         return item
-    return ("end_turn", json.dumps(item))
+    stop_reason, text = item if isinstance(item, tuple) else ("end_turn", item)
+    return reply(*([] if text is None else [text]), stop_reason=stop_reason)
 
 
 def _run_node(
@@ -1254,21 +1259,7 @@ def _run_node(
     parquet_path = tmp_path / "cleaned.parquet"
     _sparse().to_parquet(parquet_path, index=False)
     cleaned = pd.read_parquet(parquet_path)
-    queue = [_raw(item) for item in responses]
-    sent: list = []
-
-    def stream(**kwargs: object) -> MagicMock:
-        sent.append(json.loads(kwargs["messages"][0]["content"]))
-        item = queue.pop(0)
-        if isinstance(item, Exception):
-            raise item
-        stop_reason, text = item
-        message = MagicMock()
-        message.stop_reason = stop_reason
-        message.content = [] if text is None else [MagicMock(text=text)]
-        manager = MagicMock()
-        manager.__enter__.return_value.get_final_message.return_value = message
-        return manager
+    model = FakeModel(*map(_scripted, responses))
 
     supabase = MagicMock()
     at_save_time: list = []
@@ -1295,14 +1286,17 @@ def _run_node(
         patch("backend.agents.analyzer.generate_all_charts", return_value=["chart.png"] if charts is None else charts),
         patch("backend.agents.analyzer.create_tracer", return_value=MagicMock()),
         patch("backend.agents.analyzer.apply_correlation_floor", wraps=apply_correlation_floor) as floor,
-        patch.object(analyzer.client.messages, "stream", side_effect=stream),
+        patch("backend.agents.analyzer.client", new=model),
     ):
         try:
             result: object = asyncio.run(analyzer_node(state))
         except Exception as exc:  # noqa: BLE001 — the test inspects it
             result = exc
     reports = [p["analysis_report"] for p in at_save_time if "analysis_report" in p]
-    return {"result": result, "sent": sent, "reports": reports, "floor": floor, "saves": at_save_time}
+    sent = [json.loads(call.kwargs["messages"][0]["content"]) for call in model.stream.call_args_list]
+    return {
+        "result": result, "sent": sent, "reports": reports, "floor": floor, "saves": at_save_time, "model": model,
+    }
 
 
 def test_node_all_criteria_met_on_call_1_makes_one_call(tmp_path: pathlib.Path) -> None:
@@ -1483,14 +1477,14 @@ def test_node_api_error_on_the_first_call_still_raises(tmp_path: pathlib.Path) -
     assert run["reports"] == []
 
 
-def test_node_empty_content_on_a_retry_is_unusable(tmp_path: pathlib.Path) -> None:
-    """A response with no content blocks (e.g. a refusal) raises IndexError on content[0]."""
+def test_node_refused_or_empty_retries_are_unusable_each_with_its_own_reason(tmp_path: pathlib.Path) -> None:
     call_1 = _passing(1, most_surprising_finding="")
     run = _run_node(tmp_path, [call_1, ("refusal", None), ("end_turn", None)])
     [report] = run["reports"]
     assert report["call_marker"] == 1
     assert _criteria(report["unmet_criteria"]) == ["(e)", "(unusable retry)", "(unusable retry)"]
-    assert report["unmet_criteria"][1]["reason"].startswith("Retry call 2 could not be used (the response had no text content)")
+    assert report["unmet_criteria"][1]["reason"].startswith("Retry call 2 could not be used (the model refused the request)")
+    assert report["unmet_criteria"][2]["reason"].startswith("Retry call 3 could not be used (the response had no text content)")
 
 
 def test_node_error_names_each_calls_outcome(tmp_path: pathlib.Path) -> None:
@@ -1594,3 +1588,46 @@ def test_analyzer_error_write_survives_one_transient_failure(tmp_path: pathlib.P
     assert isinstance(run["result"], RuntimeError) and str(run["result"]) == "llm down"
     assert [p.get("status") for p in run["saves"]] == ["analyzing", "error", "error"]
     assert run["saves"][-1]["error_message"] == "SYSTEM_ERROR: llm down"
+
+
+# --- the model call (backend/utils/model_call.py) ---------------------------
+
+
+@pytest.mark.parametrize("shape", GOOD_SHAPES.values(), ids=GOOD_SHAPES)
+def test_node_reads_every_shape_of_reply_and_sends_its_ceiling(tmp_path: pathlib.Path, shape: Callable) -> None:
+    run = _run_node(tmp_path, [shape(_passing(1))])
+    assert run["reports"][0]["call_marker"] == 1
+    assert_request(run["model"], ("analyzer", 60000))
+
+
+@pytest.mark.parametrize("script, says", FAILURES.values(), ids=FAILURES)
+def test_node_saves_only_the_error_when_the_first_reply_is_unusable(
+    tmp_path: pathlib.Path, script: Callable, says: str
+) -> None:
+    run = _run_node(tmp_path, script())
+    assert isinstance(run["result"], ModelReplyError)
+    assert run["reports"] == []
+    assert [p["status"] for p in run["saves"] if "status" in p] == ["analyzing", "error"]
+    assert_stored_error(run["saves"][-1]["error_message"], "Analyzer", says)
+
+
+@pytest.mark.parametrize("kind", FAILURES)
+def test_node_keeps_call_1_and_stores_only_a_fixed_reason_when_a_retry_is_unusable(tmp_path: pathlib.Path, kind: str) -> None:
+    script, _ = FAILURES[kind]
+    run = _run_node(tmp_path, [_passing(1, most_surprising_finding=""), *script(), _passing(3, most_surprising_finding="")])
+    [report] = run["reports"]
+    assert report["call_marker"] == 1
+    assert report["unmet_criteria"] == [
+        {"criterion": "(e)", "reason": "most_surprising_finding is empty."},
+        {"criterion": "(unusable retry)",
+         "reason": f"Retry call 2 could not be used ({REASONS[kind]}); the response from call 1 was kept."},
+    ]
+    stored = json.dumps(run["saves"], default=str) + json.dumps(run["sent"])
+    assert REPLY_TEXT not in stored and EXPLANATION not in stored
+
+
+def test_node_a_broken_reply_repeated_is_one_analyzer_call(tmp_path: pathlib.Path) -> None:
+    run = _run_node(tmp_path, [broken(httpx.ReadError("gone")), _passing(1)])
+    assert run["reports"][0]["self_evaluation_loops"] == 1
+    assert run["reports"][0]["unmet_criteria"] == []
+    assert run["model"].stream.call_count == 2

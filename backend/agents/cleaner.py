@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 from anthropic import Anthropic
 
-from backend.config import ANTHROPIC_API_KEY, ANTHROPIC_MODEL
+from backend.config import ANTHROPIC_API_KEY
 from backend.models.schemas import (
     AnalysisStatus,
     CleanedDatasetSummary,
@@ -27,6 +27,7 @@ from backend.models.schemas import (
 )
 from backend.utils.file_handler import cleanup_temp_file, upload_to_storage
 from backend.utils.langsmith_client import create_tracer
+from backend.utils.model_call import call_model
 from backend.utils.supabase_client import get_supabase_client
 from backend.utils.supabase_retry import supabase_call
 from backend.agents.profiler import PipelineState, load_system_prompt, parse_json_response
@@ -124,8 +125,9 @@ _PHASE_OF: dict[str, str] = {
 }
 _MODEL_PHASES_BEFORE_USER = ("convert", "standardize", "fill")
 _MODEL_PHASES_AFTER_USER = ("flag",)
-# Under the SDK's non-streaming ceiling (3600 s × 16000 / 128000 = 450 s < 600 s).
-_CLEANER_MAX_TOKENS = 16000
+# Output-token ceiling for the Cleaner's call; thinking counts toward it. Measured for claude-sonnet-5-6
+# (decisions.md 2026-12-23).
+_CLEANER_MAX_TOKENS = 40000
 
 
 async def load_dataframe_from_uploads(stored_filename: str) -> pd.DataFrame:
@@ -2185,22 +2187,10 @@ async def cleaner_node(state: PipelineState) -> dict:
         )
         system_prompt = load_system_prompt("cleaner")
 
-        response = await asyncio.to_thread(
-            lambda: client.messages.create(
-                model=ANTHROPIC_MODEL,
-                max_tokens=_CLEANER_MAX_TOKENS,
-                system=system_prompt,
-                messages=[{"role": "user", "content": user_message}],
-            )
+        text = await call_model(
+            client, agent="Cleaner", system=system_prompt, message=user_message, max_tokens=_CLEANER_MAX_TOKENS
         )
-
-        if response.stop_reason == "max_tokens":
-            raise ValueError(
-                "Cleaner LLM response truncated: reached the max_tokens ceiling "
-                f"({_CLEANER_MAX_TOKENS}) before the JSON was complete."
-            )
-
-        parsed = parse_json_response(response.content[0].text)
+        parsed = parse_json_response(text)
         parsed = apply_missingness_backstop(
             parsed, df, answered, domain_hypothesis, provenance_hypothesis
         )

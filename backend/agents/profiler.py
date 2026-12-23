@@ -16,15 +16,20 @@ from typing import Any, Callable, Optional, TypedDict
 import pandas as pd
 from anthropic import Anthropic
 
-from backend.config import ANTHROPIC_API_KEY, ANTHROPIC_MODEL
+from backend.config import ANTHROPIC_API_KEY
 from backend.models.schemas import AnalysisStatus, ColumnProfile, ProfileReport
 from backend.utils.langsmith_client import create_tracer
+from backend.utils.model_call import call_model
 from backend.utils.supabase_client import get_supabase_client
 from backend.utils.supabase_retry import supabase_call
 
 logger = logging.getLogger(__name__)
 
 client = Anthropic(api_key=ANTHROPIC_API_KEY)
+
+# Output-token ceiling for the Profiler's call; thinking counts toward it. Measured for claude-sonnet-5-6
+# (decisions.md 2026-12-23); a wide file needs a longer reply (errors.md 2026-09-22).
+PROFILER_MAX_TOKENS = 40000
 
 
 class PipelineState(TypedDict):
@@ -413,16 +418,10 @@ async def profiler_node(state: PipelineState) -> PipelineState:
             df, state.get("context"), domain_resolution, duplicate_row_count
         )
 
-        response = await asyncio.to_thread(
-            lambda: client.messages.create(
-                model=ANTHROPIC_MODEL,
-                max_tokens=8000,
-                system=system_prompt,
-                messages=[{"role": "user", "content": user_message}],
-            )
+        text = await call_model(
+            client, agent="Profiler", system=system_prompt, message=user_message, max_tokens=PROFILER_MAX_TOKENS
         )
-
-        parsed = parse_json_response(response.content[0].text)
+        parsed = parse_json_response(text)
         # Decided before the gate: a pause the gate synthesizes is already
         # Python's template and must pass through exactly as the gate wrote it.
         model_paused = parsed.get("type") == "domain_confirmation_required"

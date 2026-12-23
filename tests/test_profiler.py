@@ -20,7 +20,7 @@ import logging
 import pathlib
 import uuid
 from typing import Callable
-from unittest.mock import DEFAULT, MagicMock, patch
+from unittest.mock import DEFAULT, patch
 
 import numpy as np
 import pandas as pd
@@ -40,6 +40,7 @@ from backend.agents.profiler import (
     profiler_node,
     rebuild_model_domain_pause,
 )
+from tests.fake_model import FAILURES, GOOD_SHAPES, FakeModel, assert_request, assert_stored_error, reply
 
 FIXTURES_DIR = pathlib.Path(__file__).parent / "fixtures"
 
@@ -459,17 +460,14 @@ def test_apply_computed_column_stats_tolerates_malformed_report(
 def test_profiler_node_saves_python_computed_column_stats(iris_df: pd.DataFrame) -> None:
     """The profile_report written to Supabase already carries Python's values."""
     captured: list[dict] = []
-    response = MagicMock()
-    response.content = [MagicMock(text=json.dumps(_bad_iris_profile_report()))]
     state = {"analysis_id": "test-analysis-id", "stored_filename": "iris.csv", "context": None}
 
     with (
-        patch("backend.agents.profiler.client") as mock_client,
+        patch("backend.agents.profiler.client", new=FakeModel(reply(_bad_iris_profile_report()))),
         patch("backend.agents.profiler.get_supabase_client") as mock_get_supabase_client,
         patch("backend.agents.profiler.create_tracer"),
         patch("backend.agents.profiler.load_dataframe", return_value=iris_df),
     ):
-        mock_client.messages.create.return_value = response
         mock_update = mock_get_supabase_client.return_value.table.return_value.update
         # MagicMock records a reference to the payload, and profiler_node mutates it in
         # place — snapshot it at call time so the assertions see what was actually saved.
@@ -716,22 +714,20 @@ def _ambiguous_profile_report(domain: str, score: int) -> dict:
 def _run_profiler_node(df: pd.DataFrame, state: dict, llm_payload: dict) -> tuple:
     """Run profiler_node with every service mocked; return (result, saved payloads, llm mock)."""
     captured: list[dict] = []
-    response = MagicMock()
-    response.content = [MagicMock(text=json.dumps(llm_payload))]
+    model = FakeModel(reply(llm_payload))
     with (
-        patch("backend.agents.profiler.client") as mock_client,
+        patch("backend.agents.profiler.client", new=model),
         patch("backend.agents.profiler.get_supabase_client") as mock_get_supabase_client,
         patch("backend.agents.profiler.create_tracer"),
         patch("backend.agents.profiler.load_dataframe", return_value=df),
     ):
-        mock_client.messages.create.return_value = response
         mock_update = mock_get_supabase_client.return_value.table.return_value.update
         mock_update.side_effect = lambda payload: (captured.append(copy.deepcopy(payload)), DEFAULT)[1]
         try:
             result = asyncio.run(profiler_node(state))
         except Exception as exc:  # returned so the caller can also inspect what was written
             result = exc
-    return result, captured, mock_client.messages.create
+    return result, captured, model.stream
 
 
 def _resume_state(response: dict) -> dict:
@@ -1393,24 +1389,20 @@ def test_rebuild_model_pause_warns_only_when_the_option_ids_break_the_contract(
 # Supabase writes after the LLM call survive one transient failure (Build L.2)
 # ---------------------------------------------------------------------------
 
+from backend.utils.model_call import ModelReplyError  # noqa: E402
 from tests.fake_supabase import recording_client  # noqa: E402
 
 
 def _run_profiler_node_failing(df: pd.DataFrame, state: dict, llm: object, fail_updates: frozenset) -> tuple:
-    """llm is the model's JSON payload, or an exception the call raises."""
+    """llm is the model's JSON payload, an exception the call raises, or a ready FakeModel."""
     supabase, updates = recording_client(fail_updates)
-    response = MagicMock()
-    response.content = [MagicMock(text=json.dumps(llm))] if isinstance(llm, dict) else []
+    model = llm if isinstance(llm, FakeModel) else FakeModel(llm if isinstance(llm, Exception) else reply(llm))
     with (
-        patch("backend.agents.profiler.client") as mock_client,
+        patch("backend.agents.profiler.client", new=model),
         patch("backend.agents.profiler.get_supabase_client", return_value=supabase),
         patch("backend.agents.profiler.create_tracer"),
         patch("backend.agents.profiler.load_dataframe", return_value=df),
     ):
-        if isinstance(llm, Exception):
-            mock_client.messages.create.side_effect = llm
-        else:
-            mock_client.messages.create.return_value = response
         try:
             result = asyncio.run(profiler_node(state))
         except Exception as exc:
@@ -1451,3 +1443,28 @@ def test_profiler_error_write_survives_one_transient_failure(messy_df: pd.DataFr
     assert isinstance(result, RuntimeError) and str(result) == "llm down"
     assert [p["status"] for p in payloads] == ["profiling", "error", "error"]
     assert payloads[-1]["error_message"] == "SYSTEM_ERROR: llm down"
+
+
+# ---------------------------------------------------------------------------
+# The model call (backend/utils/model_call.py)
+# ---------------------------------------------------------------------------
+
+_MESSY_STATE = {"analysis_id": "test-analysis-id", "stored_filename": "messy_data.csv", "context": None}
+
+
+@pytest.mark.parametrize("shape", GOOD_SHAPES.values(), ids=GOOD_SHAPES)
+def test_profiler_reads_every_shape_of_reply_and_sends_its_ceiling(messy_df: pd.DataFrame, shape: Callable) -> None:
+    model = FakeModel(shape(_ambiguous_profile_report("retail sales", 91)))
+    result, _ = _run_profiler_node_failing(messy_df, _MESSY_STATE, model, frozenset())
+    assert result["profile_report"]["domain_hypothesis"] == "retail sales"
+    assert_request(model, ("profiler", 40000))
+
+
+@pytest.mark.parametrize("script, says", FAILURES.values(), ids=FAILURES)
+def test_profiler_saves_only_the_error_when_its_reply_is_unusable(
+    messy_df: pd.DataFrame, script: Callable, says: str
+) -> None:
+    result, payloads = _run_profiler_node_failing(messy_df, _MESSY_STATE, FakeModel(*script()), frozenset())
+    assert isinstance(result, ModelReplyError)
+    assert [p["status"] for p in payloads] == ["profiling", "error"]
+    assert_stored_error(payloads[-1]["error_message"], "Profiler", says)
